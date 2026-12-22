@@ -48,3 +48,52 @@ test("Connect's error text is mapped to the words people see in Connect", () => 
   assert.match(explainDropError('This API key is not allowed to send this token'), /limits/);
   assert.equal(explainDropError('Insufficient balance'), 'Insufficient balance');
 });
+
+const sampleDrop = { recipient: { type: 'wallet' as const, id: 'A' }, amount: 1n, tokenContract: USDC, idempotencyKey: 'idem-1' };
+
+test('drop handles HTTP 200 and HTTP 409 idempotency replay responses without double-paying', async () => {
+  const ok200 = await new ConnectClient('k', 'https://x', reply({ transferHash: 'tx200' }, 200)).drop(sampleDrop);
+  assert.deepEqual(ok200, { ok: true, transferHash: 'tx200' });
+
+  const replayWithHash = await new ConnectClient('k', 'https://x', reply({ transferHash: 'tx409', status: 'success' }, 409)).drop(sampleDrop);
+  assert.deepEqual(replayWithHash, { ok: true, transferHash: 'tx409', alreadyPaid: true });
+
+  const replayCompletedMsg = await new ConnectClient(
+    'k',
+    'https://x',
+    reply({ statusCode: 409, message: 'Auto-drop with this idempotency key already exists (status: success)' }, 409),
+  ).drop(sampleDrop);
+  assert.deepEqual(replayCompletedMsg, { ok: true, transferHash: '', alreadyPaid: true });
+
+  const replayPending = await new ConnectClient(
+    'k',
+    'https://x',
+    reply({ statusCode: 409, message: 'Auto-drop with this idempotency key already exists (status: pending)' }, 409),
+  ).drop(sampleDrop);
+  assert.equal(replayPending.ok, false);
+  if (!replayPending.ok) {
+    assert.equal(replayPending.retryable, true);
+    assert.equal(replayPending.rejectedBeforeExecution, undefined);
+  }
+
+  const replayFailed = await new ConnectClient(
+    'k',
+    'https://x',
+    reply({ statusCode: 409, message: 'Auto-drop with this idempotency key already exists (status: failed)' }, 409),
+  ).drop(sampleDrop);
+  assert.equal(replayFailed.ok, false);
+  if (!replayFailed.ok) {
+    assert.equal(replayFailed.retryable, false);
+    assert.equal(replayFailed.rejectedBeforeExecution, undefined);
+  }
+});
+
+test('drop marks only explicit pre-execution rejections as safe to clear idempotencyKey', async () => {
+  const validation400 = await new ConnectClient('k', 'https://x', reply({ message: ['amountInWeiPerRecipient must be a number string'] }, 400)).drop(sampleDrop);
+  assert.equal(validation400.ok, false);
+  if (!validation400.ok) assert.equal(validation400.rejectedBeforeExecution, true);
+
+  const transferFailed400 = await new ConnectClient('k', 'https://x', reply({ message: 'Transfer failed' }, 400)).drop(sampleDrop);
+  assert.equal(transferFailed400.ok, false);
+  if (!transferFailed400.ok) assert.equal(transferFailed400.rejectedBeforeExecution, undefined);
+});

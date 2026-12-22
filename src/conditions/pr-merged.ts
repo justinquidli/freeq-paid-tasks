@@ -9,7 +9,7 @@
 
 import type { Entry, Submission, Task } from '../book.ts';
 import { readCredit, readPayTo } from '../credit.ts';
-import type { Judge, Pick } from '../judge.ts';
+import { escapePromptTag, type Judge, type Pick } from '../judge.ts';
 import type { Admit, Condition } from './types.ts';
 
 interface PullRequest {
@@ -140,7 +140,7 @@ export class PrMergedCondition implements Condition {
     if (Date.parse(pr.created_at) < Date.parse(task.createdAt)) return { ok: false, reason: `that pull request was opened before #${task.id} was posted` };
     if (pr.state === 'closed' && !pr.merged_at) return { ok: false, reason: 'that pull request was closed without being merged' };
     const url = `https://github.com/${repo}/pull/${number}`;
-    const taken = task.submissions.find((s) => s.proof.startsWith(url) && s.did !== entry.did);
+    const taken = task.submissions.find((s) => (s.proof === url || s.proof.startsWith(`${url} `)) && s.did !== entry.did);
     if (taken) return { ok: false, reason: `that pull request is already submission ${taken.n}` };
     return { ok: true, proof: `${url} by @${pr.user.login}`, payee: { type: 'github', id: String(pr.user.id) }, payeeLabel: `@${pr.user.login} on GitHub` };
   }
@@ -273,9 +273,10 @@ export class PrReviewedCondition extends PrMergedCondition {
           error = d.error;
           continue;
         }
+        const safeTitle = pr.title.replace(/["<>]/g, (ch) => ({ '"': "'", '<': '&lt;', '>': '&gt;' })[ch]!).replace(/[\r\n]+/g, ' ');
         const answer = await this.reviewer.complete(
           REVIEW_SYSTEM,
-          `<task>\n${task.text}\n</task>\n<pull_request title="${pr.title.replace(/"/g, "'")}">\n${pr.body ?? ''}\n</pull_request>\n<diff${d.truncated ? ' truncated="true"' : ''}>\n${d.diff}\n</diff>`,
+          `<task>\n${escapePromptTag(task.text)}\n</task>\n<pull_request title="${safeTitle}">\n${escapePromptTag(pr.body ?? '')}\n</pull_request>\n<diff${d.truncated ? ' truncated="true"' : ''}>\n${escapePromptTag(d.diff)}\n</diff>`,
         );
         if (!answer.ok) {
           error = answer.error;

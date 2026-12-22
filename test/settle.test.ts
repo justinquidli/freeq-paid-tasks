@@ -4,7 +4,18 @@ import bs58 from 'bs58';
 import { ConnectClient } from '../src/connect.ts';
 import { Judge } from '../src/judge.ts';
 import { solanaAddressOfDidKey } from '../src/payee.ts';
-import { checkBidderReputation, nextActionFor, parsePrice, settlementFor, settleOnce, type ActionDetail, type ActionEvent, type SettledStore } from '../src/settle.ts';
+import {
+  checkBidderReputation,
+  nextActionFor,
+  parsePrice,
+  resolveConnectBaseUrl,
+  resolveTokenContract,
+  settlementFor,
+  settleOnce,
+  type ActionDetail,
+  type ActionEvent,
+  type SettledStore,
+} from '../src/settle.ts';
 import { signerFromSeed } from '../src/signing.ts';
 
 const OWNER = 'did:plc:wugafreubqxaquhjrwgyqr6k';
@@ -315,4 +326,90 @@ test('reputation gate skips unverified/low-rep agent bids once and awards verifi
   assert.equal(sent[0].verb, 'award');
   assert.equal(sent[0].fields.accepts, '01BID_GOOD');
   assert.match(sent[0].humanText, /verified owner, Quidli reputation 66/);
+});
+
+test('env resolvers support TOKEN_MINT/TOKEN_CONTRACT (with SOL -> null) and CONNECT_BASE_URL/CONNECT_API_URL', () => {
+  assert.equal(resolveTokenContract({ TOKEN_MINT: 'SOL' }), null);
+  assert.equal(resolveTokenContract({ TOKEN_CONTRACT: 'sol' }), null);
+  assert.equal(resolveTokenContract({ TOKEN_MINT: 'MintA', TOKEN_CONTRACT: 'MintB' }), 'MintA');
+  assert.equal(resolveTokenContract({ TOKEN_CONTRACT: 'MintB' }), 'MintB');
+  assert.equal(resolveTokenContract({}), 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+  assert.equal(resolveConnectBaseUrl({ CONNECT_BASE_URL: 'https://a.test', CONNECT_API_URL: 'https://b.test' }), 'https://a.test');
+  assert.equal(resolveConnectBaseUrl({ CONNECT_API_URL: 'https://b.test' }), 'https://b.test');
+  assert.equal(resolveConnectBaseUrl({}), 'https://api.connect.quid.li');
+});
+
+test('settleOnce enforces budgetTotal, blocks self-payout, and handles 409 already-paid replay', async () => {
+  const b1 = detail([
+    ev('01B1', OWNER, { 'act-verb': 'offer', 'act-title': 'first', 'act-price': '0.01 USDC' }),
+    ev('01A1', OWNER, { 'act-verb': 'accept-work' }),
+  ]);
+  b1.act_id = '01B1';
+  b1.task.act_id = '01B1';
+
+  const b2 = detail([
+    ev('01B2', OWNER, { 'act-verb': 'offer', 'act-title': 'second', 'act-price': '0.01 USDC' }),
+    ev('01A2', OWNER, { 'act-verb': 'accept-work' }),
+  ]);
+  b2.act_id = '01B2';
+  b2.task.act_id = '01B2';
+
+  const fetchImpl = (async (url: string) => {
+    if (url.endsWith('/api/v1/actions')) return new Response(JSON.stringify({ tasks: [b1.task, b2.task] }));
+    if (url.includes('01B1')) return new Response(JSON.stringify(b1));
+    if (url.includes('01B2')) return new Response(JSON.stringify(b2));
+    return new Response('{}', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  // 1. Self-payout check blocks paying ownWallet without calling /drop.
+  let drops = 0;
+  const selfStore: SettledStore = {};
+  const ownWallet = solanaAddressOfDidKey(AGENT_WORKER)!;
+  await settleOnce({
+    apiBase: 'https://irc.freeq.at',
+    ownerDid: OWNER,
+    channels: ['#paid-tasks'],
+    token: USDC,
+    maxPayout: 10_000n,
+    ownWallet,
+    dryRun: false,
+    connect: new ConnectClient('k', 'https://connect.test', (async () => {
+      drops++;
+      return new Response(JSON.stringify({ transferHash: 'shouldNotRun' }), { status: 201 });
+    }) as unknown as typeof fetch),
+    store: selfStore,
+    saveStore: () => {},
+    log: () => {},
+    fetchImpl,
+  });
+  assert.equal(drops, 0);
+  assert.equal(selfStore['01B1']?.status, 'failed');
+
+  // 2. Cumulative budgetTotal allows b1 (handled via 409 already-paid replay) and blocks b2.
+  const budgetStore: SettledStore = {};
+  await settleOnce({
+    apiBase: 'https://irc.freeq.at',
+    ownerDid: OWNER,
+    channels: ['#paid-tasks'],
+    token: USDC,
+    maxPayout: 10_000n,
+    budgetTotal: 10_000n,
+    ownWallet: 'DifferentOwnWallet11111111111111111111111111',
+    dryRun: false,
+    connect: new ConnectClient('k', 'https://connect.test', (async () => {
+      drops++;
+      return new Response(
+        JSON.stringify({ statusCode: 409, message: 'Auto-drop with this idempotency key already exists (status: success)' }),
+        { status: 409 },
+      );
+    }) as unknown as typeof fetch),
+    store: budgetStore,
+    saveStore: () => {},
+    log: () => {},
+    fetchImpl,
+  });
+  assert.equal(drops, 1);
+  assert.equal(budgetStore['01B1']?.status, 'paid');
+  assert.equal(budgetStore['01B2'], undefined);
 });

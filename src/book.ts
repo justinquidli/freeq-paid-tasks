@@ -326,10 +326,15 @@ export class TaskBook {
     return t;
   }
 
-  /** A payout Connect refused: back to the owner, with a fresh key so the next attempt is a new send. */
-  payFailed(id: number, reason = 'the payout failed'): Task {
+  /**
+   * A payout that did not complete: back to the owner.
+   * Keeps idempotencyKey by default so a retry with `!pay` reuses the same key
+   * and Connect guarantees the winner is never paid twice. Only clear the key
+   * when the server explicitly rejected the request before execution.
+   */
+  payFailed(id: number, reason = 'the payout failed', opts: { clearIdempotencyKey?: boolean } = {}): Task {
     const t = this.must(id);
-    delete t.idempotencyKey;
+    if (opts.clearIdempotencyKey) delete t.idempotencyKey;
     this.hold(t, reason, t.submission);
     return t;
   }

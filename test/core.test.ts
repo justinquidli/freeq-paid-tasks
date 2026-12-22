@@ -229,17 +229,31 @@ test('a restart mid-judging judges again; a restart mid-payout keeps the idempot
   assert.equal(restarted.inFlight()[0].idempotencyKey, b.get(id)!.idempotencyKey);
 });
 
-test('a refused payout returns to the owner with a fresh key', () => {
+test('a failed payout keeps its idempotency key by default so !pay retries safely, and only clears it on explicit pre-execution rejection', () => {
   const { b, id } = contest('0.5');
   b.startJudging(id);
   b.afterPick(id, pick(1));
+  const originalKey = b.get(id)!.idempotencyKey;
+  assert.ok(originalKey);
+
+  // Uncertain/409/timeout failure: keep the same idempotencyKey across !pay retry.
   b.payFailed(id);
   const after = b.get(id)!;
   assert.equal(after.status, 'awaiting_owner');
-  assert.equal(after.idempotencyKey, undefined);
+  assert.equal(after.idempotencyKey, originalKey);
   assert.equal(after.submission!.n, 1); // !pay retries the same one
   assert.equal(b.spent, 0n);
-  assert.ok(b.ownerApproves(id).ok);
+  const retry = b.ownerApproves(id);
+  assert.ok(retry.ok);
+  assert.equal(retry.task.idempotencyKey, originalKey);
+
+  // Explicit pre-execution rejection (e.g. validation 400 or policy 403): fresh key allowed.
+  b.payFailed(id, 'Connect refused before execution', { clearIdempotencyKey: true });
+  assert.equal(b.get(id)!.idempotencyKey, undefined);
+  const retryFresh = b.ownerApproves(id);
+  assert.ok(retryFresh.ok);
+  assert.ok(retryFresh.task.idempotencyKey);
+  assert.notEqual(retryFresh.task.idempotencyKey, originalKey);
 });
 
 test('a payout to the bot\'s own wallet is called off: that submission is out, the owner picks another', () => {
