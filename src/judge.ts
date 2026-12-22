@@ -52,6 +52,12 @@ const SYSTEM = [
 
 const failed = (reason: string, detail?: string): Pick => ({ winner: null, reason, notes: {}, failed: true, ...(detail ? { detail } : {}) });
 
+/** Escapes XML delimiter tags in untrusted text so inputs cannot break out of prompt containers. */
+export function escapePromptTag(text: string, tags: readonly string[] = ['submission', 'pull_request', 'diff', 'task']): string {
+  const pattern = new RegExp(`<(\\s*/?\\s*(?:${tags.join('|')})(?:\\s[^>]*)?)>`, 'gi');
+  return text.replace(pattern, '&lt;$1&gt;');
+}
+
 export class Judge {
   constructor(
     private readonly config: JudgeConfig,
@@ -108,7 +114,7 @@ export class Judge {
   private async pickOnce(task: string, candidates: Candidate[]): Promise<Pick> {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.config.apiKey) headers.authorization = `Bearer ${this.config.apiKey}`;
-    const listed = candidates.map((c) => `<submission n="${c.n}">\n${c.text}\n</submission>`).join('\n');
+    const listed = candidates.map((c) => `<submission n="${c.n}">\n${escapePromptTag(c.text)}\n</submission>`).join('\n');
 
     let res: Response;
     try {
@@ -122,7 +128,7 @@ export class Judge {
           model: this.config.model,
           messages: [
             { role: 'system', content: SYSTEM },
-            { role: 'user', content: `<task>\n${task}\n</task>\n${listed}` },
+            { role: 'user', content: `<task>\n${escapePromptTag(task)}\n</task>\n${listed}` },
           ],
         }),
         signal: AbortSignal.timeout(60_000),

@@ -451,11 +451,11 @@ export class TaskBot {
     if (!result.ok) {
       this.log(`payout #${b.id} failed: ${result.error}`);
       if (result.retryable) {
-        // Keep it in flight with the same key; the next restart (or !pay) retries without paying twice.
+        // Keep it in flight with the same key; the next restart retries without paying twice.
         this.say(where, `Payout for #${b.id} didn't go through yet (${result.error}); it will be retried.`);
         return;
       }
-      this.d.book.payFailed(b.id, 'Connect refused the payout');
+      this.d.book.payFailed(b.id, 'Connect refused the payout', { clearIdempotencyKey: result.rejectedBeforeExecution });
       this.say(where, `Payout for #${b.id} failed: ${result.error}. Owner: !pay ${b.id} to retry.`);
       return;
     }
@@ -467,13 +467,14 @@ export class TaskBot {
         : `to the Connect wallet of that ${recipient.type === 'github' ? 'GitHub' : 'Bluesky'} account (anyone new to Connect claims it by signing in at connect.quidli.xyz with ${recipient.type === 'github' ? 'GitHub' : 'Bluesky'})`;
     const to = submission.payeeLabel ? `${submission.payeeLabel} (submitted by ${submission.nick})` : `${submission.nick} (${submission.did})`;
     const credit = b.pick?.credit ? `, ${b.pick.credit}` : '';
-    const txUrl = this.d.explorerTx(result.transferHash);
-    this.log(`paid #${b.id} ${recipient.type}:${recipient.id} ${result.transferHash}`);
-    this.say(where, `Paid #${b.id}: ${this.amount(b.amount)} → ${to} ${landed}${credit}. Receipt: ${txUrl}`);
+    const txUrl = result.transferHash ? this.d.explorerTx(result.transferHash) : '';
+    this.log(`paid #${b.id} ${recipient.type}:${recipient.id} ${result.transferHash || '(already paid)'}`);
+    const receiptPart = txUrl ? ` Receipt: ${txUrl}` : ' (already paid via Connect idempotency replay)';
+    this.say(where, `Paid #${b.id}: ${this.amount(b.amount)} → ${to} ${landed}${credit}.${receiptPart}`);
     const condition = conditionFor(b, this.d.conditions);
     if (condition.afterPaid) {
       condition
-        .afterPaid(this.d.book.get(b.id)!, { amount: this.amount(b.amount), txUrl, payeeLabel: submission.payeeLabel ?? submission.nick })
+        .afterPaid(this.d.book.get(b.id)!, { amount: this.amount(b.amount), txUrl: txUrl || 'Connect history', payeeLabel: submission.payeeLabel ?? submission.nick })
         .catch((error: unknown) => this.log(`after paying #${b.id}: ${(error as Error).message}`));
     }
   }

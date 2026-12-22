@@ -13,15 +13,28 @@
 
 import { FreeqBot } from '@freeq/bot-kit';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseReview } from './conditions/pr-merged.ts';
 import { ConnectClient } from './connect.ts';
-import { Judge } from './judge.ts';
+import { escapePromptTag, Judge } from './judge.ts';
 import { fromBaseUnits, recipientForDid, toBaseUnits, type ConnectRecipient } from './payee.ts';
 import { signerFromSeed, ulid, type MessageSigner } from './signing.ts';
+
+const DEFAULT_USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+/** Supports both TOKEN_MINT (.env.example) and TOKEN_CONTRACT, mapping SOL to null. */
+export function resolveTokenContract(envMap: Record<string, string | undefined>): string | null {
+  const raw = envMap.TOKEN_MINT?.trim() || envMap.TOKEN_CONTRACT?.trim() || DEFAULT_USDC_MINT;
+  return raw.toUpperCase() === 'SOL' ? null : raw;
+}
+
+/** Supports both CONNECT_BASE_URL (.env.example) and CONNECT_API_URL. */
+export function resolveConnectBaseUrl(envMap: Record<string, string | undefined>): string {
+  return envMap.CONNECT_BASE_URL?.trim() || envMap.CONNECT_API_URL?.trim() || 'https://api.connect.quid.li';
+}
 
 export interface TokenConfig {
   symbol: string;
@@ -340,11 +353,66 @@ export interface SettledRecord {
 
 export type SettledStore = Record<string, SettledRecord>;
 
+/** Cumulative smallest-unit amount across paid and in-flight pending bounties. */
+export function spentTotal(store: SettledStore, excludeActId?: string): bigint {
+  let sum = 0n;
+  for (const [actId, rec] of Object.entries(store)) {
+    if (actId === excludeActId) continue;
+    if ((rec.status === 'paid' || rec.status === 'pending') && rec.amount) {
+      sum += BigInt(rec.amount);
+    }
+  }
+  return sum;
+}
+
 async function executePayout(
   plan: SettlementPlan,
-  deps: { token: TokenConfig; dryRun: boolean; connect: ConnectClient; store: SettledStore; saveStore: () => void; announce?: (venue: string, line: string) => void; log: (line: string) => void },
+  deps: {
+    token: TokenConfig;
+    budgetTotal?: bigint;
+    ownWallet?: string;
+    allowSelfPayout?: boolean;
+    dryRun: boolean;
+    connect: ConnectClient;
+    store: SettledStore;
+    saveStore: () => void;
+    announce?: (venue: string, line: string) => void;
+    log: (line: string) => void;
+  },
 ): Promise<void> {
   const humanAmount = `${fromBaseUnits(plan.amount, deps.token.decimals)} ${deps.token.symbol}`;
+
+  if (deps.budgetTotal !== undefined) {
+    const used = spentTotal(deps.store, plan.actId);
+    if (used + plan.amount > deps.budgetTotal) {
+      deps.log(
+        `bounty ${plan.actId}: skipping payout (${humanAmount}), cumulative spend ${fromBaseUnits(used, deps.token.decimals)} would exceed budget ${fromBaseUnits(deps.budgetTotal, deps.token.decimals)} ${deps.token.symbol}`,
+      );
+      return;
+    }
+  }
+
+  if (!deps.allowSelfPayout && deps.ownWallet) {
+    const resolved = await deps.connect.solanaWalletOf(plan.recipient);
+    if (!resolved.ok) {
+      deps.log(`bounty ${plan.actId}: couldn't check recipient wallet (${resolved.error}), will retry`);
+      return;
+    }
+    if (resolved.wallet && resolved.wallet === deps.ownWallet) {
+      deps.log(`bounty ${plan.actId}: payout refused (${plan.assignee} resolves to own wallet ${deps.ownWallet})`);
+      if (!deps.dryRun) {
+        deps.store[plan.actId] = {
+          ...deps.store[plan.actId],
+          status: 'failed',
+          error: 'linked to the Connect account that funds this bot (self-payout)',
+          at: new Date().toISOString(),
+        };
+        deps.saveStore();
+      }
+      return;
+    }
+  }
+
   if (deps.dryRun) {
     deps.log(`[dry-run] would pay ${humanAmount} to ${plan.assignee} for bounty ${plan.actId} ("${plan.title}") in ${plan.venue}`);
     return;
@@ -384,15 +452,18 @@ async function executePayout(
   deps.store[plan.actId] = {
     ...deps.store[plan.actId],
     status: 'paid',
-    transferHash: result.transferHash,
+    ...(result.transferHash ? { transferHash: result.transferHash } : {}),
     error: undefined,
     at: new Date().toISOString(),
   };
   deps.saveStore();
 
-  const receipt = `https://solscan.io/tx/${result.transferHash}`;
-  deps.log(`paid bounty ${plan.actId}: ${humanAmount} -> ${plan.assignee} (${receipt})`);
-  deps.announce?.(plan.venue, `Paid ${humanAmount} to ${plan.assignee} for bounty ${plan.actId} ("${plan.title}") via Quidli Connect. Receipt: ${receipt}`);
+  const receipt = result.transferHash ? `https://solscan.io/tx/${result.transferHash}` : '';
+  deps.log(`paid bounty ${plan.actId}: ${humanAmount} -> ${plan.assignee}${receipt ? ` (${receipt})` : ' (already paid)'}`);
+  deps.announce?.(
+    plan.venue,
+    `Paid ${humanAmount} to ${plan.assignee} for bounty ${plan.actId} ("${plan.title}") via Quidli Connect.${receipt ? ` Receipt: ${receipt}` : ''}`,
+  );
 }
 
 export async function settleOnce(deps: {
@@ -401,6 +472,9 @@ export async function settleOnce(deps: {
   channels: string[];
   token: TokenConfig;
   maxPayout: bigint;
+  budgetTotal?: bigint;
+  ownWallet?: string;
+  allowSelfPayout?: boolean;
   minReputation?: number;
   dryRun: boolean;
   auto?: boolean;
@@ -457,6 +531,10 @@ export async function settleOnce(deps: {
 
     if (action.kind === 'award') {
       if (prev?.awardedBidId === action.bidEventId) continue; // wait for server to reflect the award
+      if (deps.budgetTotal !== undefined && spentTotal(deps.store, action.actId) + action.amount > deps.budgetTotal) {
+        log(`bounty ${action.actId}: skipping award, would exceed total budget`);
+        continue;
+      }
       const human = `${fromBaseUnits(action.amount, deps.token.decimals)} ${deps.token.symbol}`;
       let repNote = '';
       if (deps.minReputation && deps.minReputation > 0) {
@@ -498,7 +576,10 @@ export async function settleOnce(deps: {
       if (!deps.judge || !deps.sendAct) continue;
       const extra = deps.recentText?.(action.assignee, action.actId) ?? '';
       const submission = [action.submission, extra].filter(Boolean).join('\n').trim();
-      const answer = await deps.judge.complete(SUBMIT_REVIEW_SYSTEM, `<task>\n${action.title}\n</task>\n<submission>\n${submission || '(empty)'}\n</submission>`);
+      const answer = await deps.judge.complete(
+        SUBMIT_REVIEW_SYSTEM,
+        `<task>\n${escapePromptTag(action.title)}\n</task>\n<submission>\n${escapePromptTag(submission || '(empty)')}\n</submission>`,
+      );
       if (!answer.ok) {
         log(`bounty ${action.actId}: judge failed (${answer.error}), will retry`);
         continue;
@@ -509,6 +590,10 @@ export async function settleOnce(deps: {
       deps.saveStore();
 
       if (verdict.approve) {
+        if (deps.budgetTotal !== undefined && spentTotal(deps.store, action.actId) + action.amount > deps.budgetTotal) {
+          log(`bounty ${action.actId}: approved submit ${action.submitEventId}, but total budget is exhausted; skipping accept-work and payout`);
+          continue;
+        }
         log(`bounty ${action.actId}: approved submit ${action.submitEventId} (${verdict.reason})`);
         if (!deps.dryRun) {
           deps.sendAct(action.venue, 'accept-work', action.actId, {}, `accepted the work: ${verdict.reason}`);
@@ -547,9 +632,12 @@ async function main(): Promise<void> {
   const token: TokenConfig = {
     symbol: env('TOKEN_SYMBOL', 'USDC'),
     decimals: Number(env('TOKEN_DECIMALS', '6')),
-    contract: process.env.TOKEN_CONTRACT?.trim() || 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+    contract: resolveTokenContract(process.env),
   };
   const maxPayout = toBaseUnits(env('SETTLE_MAX_PAYOUT', env('AUTO_PAY_LIMIT', '0.01')), token.decimals);
+  const rawBudgetTotal = process.env.SETTLE_BUDGET_TOTAL?.trim() || process.env.BUDGET_TOTAL?.trim();
+  const budgetTotal = rawBudgetTotal ? toBaseUnits(rawBudgetTotal, token.decimals) : undefined;
+  const allowSelfPayout = env('ALLOW_SELF_PAYOUT', 'false').toLowerCase() === 'true';
   const minReputation = Number(env('SETTLE_MIN_REPUTATION', '0'));
   const pollMs = Number(env('SETTLE_POLL_MS', '10000'));
   const dryRun = env('SETTLE_DRY_RUN', 'false').toLowerCase() === 'true';
@@ -561,11 +649,28 @@ async function main(): Promise<void> {
   const botName = env('SETTLE_BOT_NAME', auto ? 'quidli-poster' : env('BOT_NAME', 'quidli-tasks'));
   const root = process.env.FREEQ_BOTS_ROOT?.trim() || join(homedir(), '.freeq', 'bots');
   const storePath = join(root, botName, 'settled-bounties.json');
-  mkdirSync(dirname(storePath), { recursive: true });
+  mkdirSync(dirname(storePath), { recursive: true, mode: 0o700 });
   const store: SettledStore = existsSync(storePath) ? (JSON.parse(readFileSync(storePath, 'utf8')) as SettledStore) : {};
-  const saveStore = () => writeFileSync(storePath, JSON.stringify(store, null, 2), { mode: 0o600 });
+  const saveStore = () => {
+    const tmpPath = `${storePath}.tmp`;
+    writeFileSync(tmpPath, JSON.stringify(store, null, 2), { mode: 0o600 });
+    renameSync(tmpPath, storePath);
+  };
 
-  const connect = new ConnectClient(env('CONNECT_API_KEY'), env('CONNECT_API_URL', 'https://api.connect.quid.li'));
+  const connect = new ConnectClient(env('CONNECT_API_KEY'), resolveConnectBaseUrl(process.env));
+  let ownWallet = '';
+  {
+    const bal = await connect.balance(token.contract);
+    if (!bal.ok) {
+      if (bal.keyRejected || !dryRun) {
+        console.error(bal.keyRejected ? `Connect rejected CONNECT_API_KEY: ${bal.error}` : `Can't reach Connect to check the key: ${bal.error}`);
+        process.exit(1);
+      }
+      console.warn(`warning: couldn't fetch agent wallet balance in dry-run (${bal.error}); self-payout check disabled`);
+    } else {
+      ownWallet = bal.balance.walletAddress;
+    }
+  }
   const judge = process.env.JUDGE_BASE_URL?.trim()
     ? new Judge({ baseUrl: env('JUDGE_BASE_URL'), model: env('JUDGE_MODEL', 'claude-haiku-5-5'), apiKey: process.env.JUDGE_API_KEY?.trim() || undefined })
     : null;
@@ -627,14 +732,43 @@ async function main(): Promise<void> {
   log(
     `watching ${apiBase}/api/v1/actions for bounties by ${offererDid}` +
       `${channels.length ? ` in ${channels.join(', ')}` : ' (all channels)'}; max ${fromBaseUnits(maxPayout, token.decimals)} ${token.symbol}` +
+      `${budgetTotal !== undefined ? `; total budget ${fromBaseUnits(budgetTotal, token.decimals)} ${token.symbol}` : ''}` +
       `${minReputation > 0 ? `; min reputation ${minReputation}` : ''}` +
       `${auto ? ` [AUTO, judge: ${judge!.model}]` : ''}${dryRun ? ' [DRY RUN]' : ''}`,
   );
 
-  const tick = () =>
-    settleOnce({ apiBase, ownerDid: offererDid, channels, token, maxPayout, minReputation, dryRun, auto, judge, sendAct, recentText, connect, store, saveStore, announce, log }).catch(
-      (err: unknown) => log(`poll error: ${(err as Error).message}`),
-    );
+  let tickInFlight = false;
+  const tick = async () => {
+    if (tickInFlight) return;
+    tickInFlight = true;
+    try {
+      await settleOnce({
+        apiBase,
+        ownerDid: offererDid,
+        channels,
+        token,
+        maxPayout,
+        budgetTotal,
+        ownWallet,
+        allowSelfPayout,
+        minReputation,
+        dryRun,
+        auto,
+        judge,
+        sendAct,
+        recentText,
+        connect,
+        store,
+        saveStore,
+        announce,
+        log,
+      });
+    } catch (err: unknown) {
+      log(`poll error: ${(err as Error).message}`);
+    } finally {
+      tickInFlight = false;
+    }
+  };
 
   await tick();
   const interval = setInterval(() => void tick(), pollMs);

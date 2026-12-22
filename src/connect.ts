@@ -15,7 +15,9 @@ export interface DropRequest {
   idempotencyKey: string;
 }
 
-export type DropResult = { ok: true; transferHash: string } | { ok: false; error: string; retryable: boolean };
+export type DropResult =
+  | { ok: true; transferHash: string; alreadyPaid?: boolean }
+  | { ok: false; error: string; retryable: boolean; rejectedBeforeExecution?: boolean };
 
 export interface WalletBalance {
   walletAddress: string;
@@ -124,13 +126,33 @@ export class ConnectClient {
       }
 
       const body = (await res.json().catch(() => ({}))) as { transferHash?: string; message?: string | string[]; status?: string };
-      if (res.status === 201 && body.transferHash) return { ok: true, transferHash: body.transferHash };
+      if ((res.status === 200 || res.status === 201) && body.transferHash) {
+        return { ok: true, transferHash: body.transferHash };
+      }
       if (res.status === 202) {
         await new Promise((r) => setTimeout(r, 3_000));
         continue;
       }
       const message = Array.isArray(body.message) ? body.message.join('; ') : (body.message ?? `HTTP ${res.status}`);
-      return { ok: false, error: explainDropError(message), retryable: res.status >= 500 || res.status === 429 };
+      if (res.status === 409) {
+        const status = (body.status ?? /\bstatus:\s*([a-z_]+)/i.exec(message)?.[1] ?? '').toLowerCase();
+        if (body.transferHash || status === 'success' || status === 'completed' || status === 'partial_success') {
+          return { ok: true, transferHash: body.transferHash ?? '', alreadyPaid: true };
+        }
+        if (status === 'pending' || status === 'processing' || status === 'in_progress') {
+          return { ok: false, error: explainDropError(message), retryable: true };
+        }
+        return { ok: false, error: explainDropError(message), retryable: false };
+      }
+      const retryable = res.status >= 500 || res.status === 429;
+      const rejectedBeforeExecution =
+        res.status === 401 || res.status === 403 || (res.status === 400 && !/transfer failed/i.test(message));
+      return {
+        ok: false,
+        error: explainDropError(message),
+        retryable,
+        ...(rejectedBeforeExecution ? { rejectedBeforeExecution: true } : {}),
+      };
     }
     return { ok: false, error: 'Connect is still provisioning the recipient; try again shortly', retryable: true };
   }
